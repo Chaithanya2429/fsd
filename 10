@@ -1,0 +1,333 @@
+NewProject/
+│
+├── models/
+│   ├── User.js
+│   └── Student.js
+│
+├── middleware/
+│   └── authorize.js
+│
+├── config/
+│   └── passport.js
+│
+├── app.js
+└── package.json
+
+
+npm init -y
+npm install express mongoose passport passport-local express-session bcrypt
+
+
+const mongoose = require('mongoose');
+
+const userSchema = new mongoose.Schema({
+    username: {
+        type: String,
+        required: true,
+        unique: true
+    },
+    password: {
+        type: String,
+        required: true
+    },
+    role: {
+        type: String,
+        enum: ['admin', 'user'],
+        default: 'user'
+    }
+});
+
+module.exports = mongoose.model('User', userSchema);
+const mongoose = require('mongoose');
+
+const studentSchema = new mongoose.Schema({
+    usn: {
+        type: String,
+        required: true,
+        unique: true
+    },
+    name: {
+        type: String,
+        required: true
+    },
+    branch: {
+        type: String,
+        required: true
+    },
+    semester: {
+        type: Number,
+        required: true
+    }
+});
+
+module.exports = mongoose.model('Student', studentSchema);
+
+const LocalStrategy = require('passport-local').Strategy;
+const bcrypt = require('bcrypt');
+const User = require('../models/User');
+
+module.exports = function(passport) {
+
+    passport.use(new LocalStrategy(
+        async (username, password, done) => {
+            try {
+                const user = await User.findOne({ username });
+
+                if (!user) {
+                    return done(null, false);
+                }
+
+                const match = await bcrypt.compare(
+                    password,
+                    user.password
+                );
+
+                if (!match) {
+                    return done(null, false);
+                }
+
+                return done(null, user);
+
+            } catch (err) {
+                return done(err);
+            }
+        }
+    ));
+
+    passport.serializeUser((user, done) => {
+        done(null, user.id);
+    });
+
+    passport.deserializeUser(async (id, done) => {
+        try {
+            const user = await User.findById(id);
+            done(null, user || false);
+        } catch (err) {
+            done(err);
+        }
+    });
+};
+function authorize(...allowedRoles) {
+
+    return function(req, res, next) {
+
+        if (!req.isAuthenticated()) {
+            return res.status(401).json({
+                message: "Please login first"
+            });
+        }
+
+        if (!allowedRoles.includes(req.user.role)) {
+            return res.status(403).json({
+                message: "Access denied. Insufficient permissions"
+            });
+        }
+
+        next();
+    };
+}
+
+module.exports = authorize;
+const express = require('express');
+const mongoose = require('mongoose');
+const session = require('express-session');
+const passport = require('passport');
+const bcrypt = require('bcrypt');
+
+const User = require('./models/User');
+const Student = require('./models/Student');
+const authorize = require('./middleware/authorize');
+
+const app = express();
+
+// MongoDB Connection
+mongoose.connect('mongodb://127.0.0.1:27017/CollegeDB')
+    .then(() => console.log("MongoDB Connected"))
+    .catch(err => console.log(err));
+
+// Middleware
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+
+// Session Configuration
+app.use(session({
+    secret: process.env.SESSION_SECRET || 'collegeSecret123',
+    resave: false,
+    saveUninitialized: false
+}));
+
+// Passport Configuration
+require('./config/passport')(passport);
+
+app.use(passport.initialize());
+app.use(passport.session());
+
+// User Registration
+app.post('/register', async (req, res) => {
+    try {
+        const { username, password } = req.body;
+
+        const existingUser = await User.findOne({ username });
+
+        if (existingUser) {
+            return res.status(409).json({
+                message: "Username already exists"
+            });
+        }
+
+        const hashedPassword = await bcrypt.hash(password, 10);
+
+        const user = new User({
+            username,
+            password: hashedPassword,
+            role: 'user'
+        });
+
+        await user.save();
+
+        res.status(201).json({
+            message: "User registered successfully"
+        });
+
+    } catch (err) {
+        res.status(400).json({
+            message: "Registration failed"
+        });
+    }
+});
+
+// Login
+app.post('/login', (req, res, next) => {
+    passport.authenticate('local', (err, user) => {
+
+        if (err) {
+            return next(err);
+        }
+
+        if (!user) {
+            return res.status(401).json({
+                message: "Invalid username or password"
+            });
+        }
+
+        req.logIn(user, (err) => {
+            if (err) {
+                return next(err);
+            }
+
+            res.json({
+                message: "Login successful",
+                username: req.user.username,
+                role: req.user.role
+            });
+        });
+
+    })(req, res, next);
+});
+
+// Public Route
+app.get('/', (req, res) => {
+    res.send("Welcome to College Management System");
+});
+
+// Admin Only Route
+app.get('/admin', authorize('admin'), (req, res) => {
+    res.json({
+        message: "Welcome Admin. You can manage student records."
+    });
+});
+
+// Add Student - Admin Only
+app.post('/students', authorize('admin'), async (req, res) => {
+    try {
+        const student = new Student({
+            usn: req.body.usn,
+            name: req.body.name,
+            branch: req.body.branch,
+            semester: req.body.semester
+        });
+
+        await student.save();
+
+        res.status(201).json({
+            message: "Student added successfully",
+            student: student
+        });
+
+    } catch (err) {
+        res.status(400).json({
+            message: "Student insertion failed"
+        });
+    }
+});
+
+// View All Students - Admin and User
+app.get('/students', authorize('admin', 'user'), async (req, res) => {
+    try {
+        const students = await Student.find();
+
+        res.json({
+            message: "Student records retrieved successfully",
+            students: students
+        });
+
+    } catch (err) {
+        res.status(500).json({
+            message: "Error retrieving student records"
+        });
+    }
+});
+
+// Delete Student - Admin Only
+app.delete('/students/:id', authorize('admin'), async (req, res) => {
+    try {
+        const student = await Student.findByIdAndDelete(req.params.id);
+
+        if (!student) {
+            return res.status(404).json({
+                message: "Student not found"
+            });
+        }
+
+        res.json({
+            message: "Student record deleted successfully",
+            deletedStudent: student
+        });
+
+    } catch (err) {
+        res.status(500).json({
+            message: "Error deleting student record"
+        });
+    }
+});
+
+// Logout
+app.post('/logout', (req, res, next) => {
+    req.logout((err) => {
+        if (err) {
+            return next(err);
+        }
+
+        req.session.destroy((err) => {
+            if (err) {
+                return res.status(500).json({
+                    message: "Logout failed"
+                });
+            }
+
+            res.clearCookie('connect.sid');
+
+            res.json({
+                message: "Logged out successfully"
+            });
+        });
+    });
+});
+
+// Start Server
+app.listen(3000, () => {
+    console.log("Server running at http://localhost:3000");
+});
+
+module.exports = app;
+
